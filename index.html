@@ -213,10 +213,19 @@ textarea:focus-visible{outline:none;border-color:rgba(125,189,245,.5)}
 <script src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
 <script>
 /* ============================================================
-   Developer only: put the Colab server URL here,
-   or open the page once as  index.html?api=https://xxxx.trycloudflare.com
-   (it gets saved in the browser; nothing about it is shown to users)
+   Configuration
+   - Default backend: the fine-tuned Qwen3-VL-8B OCR model deployed
+     as a Hugging Face Space (no server of your own needed).
+   - HF_TOKEN: Hugging Face read-only access token, sent as a Bearer
+     header on every request to the Space API.
+   - Optional override: open the page once as
+       index.html?api=https://xxxx.trycloudflare.com
+     to call a legacy /predict backend instead (saved in the browser).
    ============================================================ */
+const HF_SPACE_URL = "https://ahmednabiled-qwen3-vl-8b-ocr-lora-demo.hf.space";
+const HF_TOKEN = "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";
+const OCR_PROMPT = "Extract all text from the image.";
+const MAX_NEW_TOKENS = 1024;
 const API_URL = "";
 
 (function(){
@@ -303,6 +312,59 @@ const API_URL = "";
     setTimeout(()=>copyBtn.classList.remove('copied'),1600);
   });
 
+  /* Hugging Face Space backend: upload -> call /extract_text -> read SSE result */
+  async function extractFromSpace(image){
+    const auth={'Authorization':'Bearer '+HF_TOKEN};
+
+    // 1) Upload the image to the Space
+    const fd=new FormData();
+    fd.append('files',image,image.name||'image.png');
+    const up=await fetch(HF_SPACE_URL+'/gradio_api/upload',{method:'POST',headers:auth,body:fd});
+    if(!up.ok) throw new Error('upload HTTP '+up.status);
+    const files=await up.json();
+    const serverPath=Array.isArray(files)?files[0]:(files&&files.files&&files.files[0]);
+    if(!serverPath) throw new Error('upload returned no path');
+
+    // 2) Start the OCR call (api_name=/extract_text)
+    const call=await fetch(HF_SPACE_URL+'/gradio_api/call/extract_text',{
+      method:'POST',
+      headers:Object.assign({'Content-Type':'application/json'},auth),
+      body:JSON.stringify({data:[
+        {path:serverPath,meta:{_type:'gradio.FileData'}},
+        OCR_PROMPT,
+        MAX_NEW_TOKENS
+      ]})
+    });
+    if(!call.ok) throw new Error('call HTTP '+call.status);
+    const {event_id}=await call.json();
+
+    // 3) Read the server-sent events stream for the result
+    const res=await fetch(HF_SPACE_URL+'/gradio_api/call/extract_text/'+encodeURIComponent(event_id),{headers:auth});
+    if(!res.ok) throw new Error('result HTTP '+res.status);
+    const raw=await res.text();
+    let evt='', result=null, err=null;
+    for(const line of raw.split(/\r?\n/)){
+      if(line.startsWith('event:')) evt=line.slice(6).trim();
+      else if(line.startsWith('data:')){
+        const payload=line.slice(5).trim();
+        if(evt==='complete'){ try{ result=JSON.parse(payload); }catch(e){} }
+        else if(evt==='error'){ err=payload||'model error'; }
+      }
+    }
+    if(err) throw new Error(err);
+    const text=Array.isArray(result)?result[0]:result;
+    return String(text||'').trim();
+  }
+
+  /* Optional legacy backend: POST {base}/predict with form field "image" */
+  async function extractFromBackend(base,image){
+    const fd=new FormData(); fd.append('image',image);
+    const r=await fetch(base+'/predict',{method:'POST',body:fd,headers:{'ngrok-skip-browser-warning':'1'}});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok || j.error) throw new Error(j.error||('HTTP '+r.status));
+    return String(j.text||'').trim();
+  }
+
   /* Extract */
   go.addEventListener('click',async()=>{
     if(!current) return;
@@ -312,12 +374,7 @@ const API_URL = "";
     go.innerHTML='Reading<span class="dots"><span>.</span><span>.</span><span>.</span></span>';
     setStatus('');
     try{
-      if(!base) throw new Error('config');
-      const fd=new FormData(); fd.append('image',current);
-      const r=await fetch(base+'/predict',{method:'POST',body:fd,headers:{'ngrok-skip-browser-warning':'1'}});
-      const j=await r.json().catch(()=>({}));
-      if(!r.ok || j.error) throw new Error(j.error||('HTTP '+r.status));
-      const text=(j.text||'').trim();
+      const text=base ? await extractFromBackend(base,current) : await extractFromSpace(current);
       if(!text){ setStatus("Couldn't read anything from this image. Try a clearer photo with better lighting.",'err'); }
       else{ reveal(text); setStatus('Done. You can edit the text before copying.','ok'); }
     }catch(e){
