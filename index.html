@@ -216,14 +216,16 @@ textarea:focus-visible{outline:none;border-color:rgba(125,189,245,.5)}
    Configuration
    - Default backend: the fine-tuned Qwen3-VL-8B OCR model deployed
      as a Hugging Face Space (no server of your own needed).
-   - HF_TOKEN: Hugging Face read-only access token, sent as a Bearer
-     header on every request to the Space API.
+   - No API key is required: the Space API is public, and each
+     visitor gets their own free daily GPU quota (ZeroGPU).
+   - Optional: pass a Hugging Face read-only token as
+       index.html?token=hf_xxxxxxxx
+     to use that account's (larger) quota instead (stored in the browser).
    - Optional override: open the page once as
        index.html?api=https://xxxx.trycloudflare.com
-     to call a legacy /predict backend instead (saved in the browser).
+     to call a legacy /predict backend instead (stored in the browser).
    ============================================================ */
 const HF_SPACE_URL = "https://ahmednabiled-qwen3-vl-8b-ocr-lora-demo.hf.space";
-const HF_TOKEN = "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";
 const OCR_PROMPT = "Extract all text from the image.";
 const MAX_NEW_TOKENS = 1024;
 const API_URL = "";
@@ -234,6 +236,14 @@ const API_URL = "";
         statusEl=$('status'), copyBtn=$('copy'), prev=$('preview'), pvWrap=$('pvWrap'),
         resultCard=$('resultCard');
   let current=null, typing=null, objectUrl=null;
+
+  function hfToken(){
+    try{
+      const q=new URLSearchParams(location.search).get('token');
+      if(q){ localStorage.setItem('hw_hf_token',q); }
+      return (q || localStorage.getItem('hw_hf_token') || '').trim();
+    }catch(e){ return ''; }
+  }
 
   function apiBase(){
     try{
@@ -314,7 +324,8 @@ const API_URL = "";
 
   /* Hugging Face Space backend: upload -> call /extract_text -> read SSE result */
   async function extractFromSpace(image){
-    const auth={'Authorization':'Bearer '+HF_TOKEN};
+    const token=hfToken();
+    const auth=token ? {'Authorization':'Bearer '+token} : {};
 
     // 1) Upload the image to the Space
     const fd=new FormData();
@@ -351,7 +362,17 @@ const API_URL = "";
         else if(evt==='error'){ err=payload||'model error'; }
       }
     }
-    if(err) throw new Error(err);
+    if(err){
+      let msg=err;
+      try{
+        const d=JSON.parse(err);
+        msg=(d.title||'')+(d.error?': '+d.error:'');
+        if(/quota|runs limit/i.test(err)){
+          msg='The free daily GPU quota is used up for now. It resets 24 hours after the first run — please try again later.';
+        }
+      }catch(e){}
+      const ex=new Error(msg); ex.userMessage=msg; throw ex;
+    }
     const text=Array.isArray(result)?result[0]:result;
     return String(text||'').trim();
   }
@@ -379,7 +400,7 @@ const API_URL = "";
       else{ reveal(text); setStatus('Done. You can edit the text before copying.','ok'); }
     }catch(e){
       console.error('[handwriting-reader]',e);
-      setStatus('Something went wrong while reading the image. Please try again in a moment.','err');
+      setStatus(e.userMessage || 'Something went wrong while reading the image. Please try again in a moment.','err');
     }finally{
       go.textContent='Extract text'; go.disabled=false; clr.disabled=false; drop.classList.remove('busy');
     }
